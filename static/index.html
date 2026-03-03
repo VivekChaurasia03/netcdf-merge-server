@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NetCDF Merge Server</title>
+  <link rel="stylesheet" href="/style.css" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+</head>
+
+<body>
+  <div class="container">
+    <header>
+      <h1>NetCDF Merge Server</h1>
+      <p class="subtitle">Upload two NetCDF4 parts, merge them in memory, download the result.</p>
+    </header>
+
+    <!-- Name input -->
+    <div class="name-section">
+      <label for="merge-name">Merge Key</label>
+      <input type="text" id="merge-name" placeholder="e.g. experiment_01" value="test1" />
+    </div>
+
+    <!-- Upload cards -->
+    <div class="cards">
+      <!-- Part A -->
+      <div class="card" id="card-a">
+        <div class="card-header">
+          <span class="card-label">Part A</span>
+          <span class="card-status" id="status-a"></span>
+        </div>
+        <div class="drop-zone" id="drop-a">
+          <input type="file" id="file-a" accept=".nc" />
+          <div class="drop-prompt">
+            <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.5">
+              <path d="M12 16V4m0 0L8 8m4-4l4 4" />
+              <path d="M20 16v2a2 2 0 01-2 2H6a2 2 0 01-2-2v-2" />
+            </svg>
+            <p>Click to upload a <strong>.nc</strong> file</p>
+          </div>
+          <div class="file-info" id="info-a" hidden>
+            <span class="file-name"></span>
+            <span class="file-size"></span>
+          </div>
+        </div>
+        <button class="btn btn-upload" id="btn-upload-a" disabled>Upload Part A</button>
+      </div>
+
+      <!-- Part B -->
+      <div class="card" id="card-b">
+        <div class="card-header">
+          <span class="card-label">Part B</span>
+          <span class="card-status" id="status-b"></span>
+        </div>
+        <div class="drop-zone" id="drop-b">
+          <input type="file" id="file-b" accept=".nc" />
+          <div class="drop-prompt">
+            <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.5">
+              <path d="M12 16V4m0 0L8 8m4-4l4 4" />
+              <path d="M20 16v2a2 2 0 01-2 2H6a2 2 0 01-2-2v-2" />
+            </svg>
+            <p>Click to upload a <strong>.nc</strong> file</p>
+          </div>
+          <div class="file-info" id="info-b" hidden>
+            <span class="file-name"></span>
+            <span class="file-size"></span>
+          </div>
+        </div>
+        <button class="btn btn-upload" id="btn-upload-b" disabled>Upload Part B</button>
+      </div>
+    </div>
+
+    <!-- Merge -->
+    <div class="merge-section">
+      <button class="btn btn-merge" id="btn-merge" disabled>
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M8 6l4-4 4 4" />
+          <path d="M12 2v10" />
+          <path d="M4 14a4 4 0 004 4h8a4 4 0 004-4" />
+        </svg>
+        Merge &amp; Download
+      </button>
+      <div class="merge-status" id="merge-status"></div>
+    </div>
+
+    <!-- Log -->
+    <div class="log-section" id="log-section" hidden>
+      <h2>Activity Log</h2>
+      <ul id="log-list"></ul>
+    </div>
+  </div>
+
+  <script>
+    const $ = (sel) => document.querySelector(sel);
+
+    // --- state ---
+    let uploadedA = false;
+    let uploadedB = false;
+
+    // --- helpers ---
+    function getName() {
+      return $('#merge-name').value.trim() || 'default';
+    }
+
+    function formatBytes(b) {
+      if (b < 1024) return b + ' B';
+      if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+      return (b / 1048576).toFixed(2) + ' MB';
+    }
+
+    function log(msg, type = 'info') {
+      const section = $('#log-section');
+      section.hidden = false;
+      const li = document.createElement('li');
+      li.className = type;
+      const time = new Date().toLocaleTimeString();
+      li.innerHTML = `<span class="log-time">${time}</span> ${msg}`;
+      $('#log-list').prepend(li);
+    }
+
+    function updateMergeBtn() {
+      $('#btn-merge').disabled = !(uploadedA && uploadedB);
+    }
+
+    function setStatus(id, text, type) {
+      const el = $(`#status-${id}`);
+      el.textContent = text;
+      el.className = 'card-status ' + type;
+    }
+
+    // --- file selection ---
+    function setupDropZone(zone, fileInput, infoEl, btnUpload) {
+      fileInput.addEventListener('click', (e) => e.stopPropagation());
+      zone.addEventListener('click', () => {
+        if (cachedBlob) return; // locked after merge
+        fileInput.click();
+      });
+
+      fileInput.addEventListener('change', () => {
+        const file = fileInput.files[0];
+        if (!file) return;
+        zone.querySelector('.drop-prompt').hidden = true;
+        infoEl.hidden = false;
+        infoEl.querySelector('.file-name').textContent = file.name;
+        infoEl.querySelector('.file-size').textContent = formatBytes(file.size);
+        btnUpload.disabled = false;
+        zone.classList.add('has-file');
+      });
+    }
+
+    let cachedBlob = null;
+
+    setupDropZone($('#drop-a'), $('#file-a'), $('#info-a'), $('#btn-upload-a'));
+    setupDropZone($('#drop-b'), $('#file-b'), $('#info-b'), $('#btn-upload-b'));
+
+    // --- upload ---
+    async function upload(part, fileInput) {
+      const file = fileInput.files[0];
+      if (!file) return;
+      const name = getName();
+
+      setStatus(part, 'Uploading…', 'pending');
+      log(`Uploading <strong>${file.name}</strong> as part_${part} (key: ${name})…`);
+
+      try {
+        const resp = await fetch(`/part_${part}?name=${encodeURIComponent(name)}`, {
+          method: 'POST',
+          body: file,
+        });
+        const text = await resp.text();
+        if (resp.ok) {
+          setStatus(part, '✓ Stored', 'success');
+          log(`Part ${part.toUpperCase()} stored — <em>${text}</em>`, 'success');
+          return true;
+        } else {
+          setStatus(part, 'Error', 'error');
+          log(`Part ${part.toUpperCase()} failed (${resp.status}): ${text}`, 'error');
+          return false;
+        }
+      } catch (err) {
+        setStatus(part, 'Error', 'error');
+        log(`Upload error: ${err.message}`, 'error');
+        return false;
+      }
+    }
+
+    $('#btn-upload-a').addEventListener('click', async () => {
+      const btn = $('#btn-upload-a');
+      btn.disabled = true;
+      uploadedA = await upload('a', $('#file-a'));
+      if (uploadedA) { btn.textContent = '✓ Uploaded'; }
+      else { btn.disabled = false; }
+      updateMergeBtn();
+    });
+
+    $('#btn-upload-b').addEventListener('click', async () => {
+      const btn = $('#btn-upload-b');
+      btn.disabled = true;
+      uploadedB = await upload('b', $('#file-b'));
+      if (uploadedB) { btn.textContent = '✓ Uploaded'; }
+      else { btn.disabled = false; }
+      updateMergeBtn();
+    });
+
+    // --- merge ---
+
+    function triggerDownload(blob) {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'merged.nc';
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    $('#btn-merge').addEventListener('click', async () => {
+      const btn = $('#btn-merge');
+      const statusEl = $('#merge-status');
+
+      // If already merged, just re-download from cache
+      if (cachedBlob) {
+        triggerDownload(cachedBlob);
+        log(`Re-downloaded <strong>merged.nc</strong> (${formatBytes(cachedBlob.size)}) from cache`, 'success');
+        return;
+      }
+
+      // First time — call the server
+      btn.disabled = true;
+      const name = getName();
+      statusEl.textContent = 'Merging…';
+      statusEl.className = 'merge-status pending';
+      log(`Requesting merge for key: <strong>${name}</strong>…`);
+
+      try {
+        const resp = await fetch(`/read?name=${encodeURIComponent(name)}`);
+        if (!resp.ok) {
+          const text = await resp.text();
+          statusEl.textContent = `Error: ${text}`;
+          statusEl.className = 'merge-status error';
+          log(`Merge failed (${resp.status}): ${text}`, 'error');
+          btn.disabled = false;
+          return;
+        }
+
+        cachedBlob = await resp.blob();
+        triggerDownload(cachedBlob);
+
+        // Swap to download mode
+        btn.innerHTML = '⬇ Download merged.nc';
+        btn.disabled = false;
+        statusEl.textContent = `✓ Merged (${formatBytes(cachedBlob.size)})`;
+        statusEl.className = 'merge-status success';
+        log(`Merge complete — downloaded <strong>merged.nc</strong> (${formatBytes(cachedBlob.size)})`, 'success');
+      } catch (err) {
+        statusEl.textContent = `Error: ${err.message}`;
+        statusEl.className = 'merge-status error';
+        log(`Merge error: ${err.message}`, 'error');
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+
+</html>

@@ -1,0 +1,6 @@
+/target
+*.nc
+cargo.log
+.claude
+CLAUDE.md
+docs

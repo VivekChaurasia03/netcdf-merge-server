@@ -1,0 +1,333 @@
+/* ===== Reset & Base ===== */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+:root {
+  --bg: #0f1117;
+  --surface: #1a1d27;
+  --surface-2: #232735;
+  --border: #2e3345;
+  --text: #e4e6f0;
+  --text-dim: #8b8fa5;
+  --accent: #6c7bff;
+  --accent-g: linear-gradient(135deg, #6c7bff 0%, #a78bfa 100%);
+  --success: #34d399;
+  --error: #f87171;
+  --pending: #fbbf24;
+  --radius: 12px;
+  --radius-sm: 8px;
+  --shadow: 0 4px 24px rgba(0, 0, 0, .35);
+}
+
+html {
+  font-size: 16px;
+}
+
+body {
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  min-height: 100vh;
+  display: flex;
+  justify-content: center;
+  padding: 3rem 1rem;
+}
+
+/* ===== Layout ===== */
+.container {
+  max-width: 720px;
+  width: 100%;
+}
+
+header {
+  text-align: center;
+  margin-bottom: 2.5rem;
+}
+
+header h1 {
+  font-size: 1.75rem;
+  font-weight: 700;
+  background: var(--accent-g);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+
+header .subtitle {
+  margin-top: .5rem;
+  color: var(--text-dim);
+  font-size: .9rem;
+}
+
+/* ===== Name Input ===== */
+.name-section {
+  margin-bottom: 1.5rem;
+}
+
+.name-section label {
+  display: block;
+  font-size: .8rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  color: var(--text-dim);
+  margin-bottom: .4rem;
+}
+
+.name-section input {
+  width: 100%;
+  padding: .65rem 1rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font-size: .95rem;
+  font-family: inherit;
+  outline: none;
+  transition: border-color .2s;
+}
+
+.name-section input:focus {
+  border-color: var(--accent);
+}
+
+/* ===== Cards ===== */
+.cards {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1rem;
+  margin-bottom: 1.5rem;
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: .75rem;
+  transition: border-color .2s;
+}
+
+.card:hover {
+  border-color: #3e4460;
+}
+
+.card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.card-label {
+  font-weight: 600;
+  font-size: .95rem;
+}
+
+.card-status {
+  font-size: .75rem;
+  font-weight: 500;
+  padding: .15rem .55rem;
+  border-radius: 999px;
+}
+
+.card-status.success {
+  background: rgba(52, 211, 153, .15);
+  color: var(--success);
+}
+
+.card-status.error {
+  background: rgba(248, 113, 113, .15);
+  color: var(--error);
+}
+
+.card-status.pending {
+  background: rgba(251, 191, 36, .15);
+  color: var(--pending);
+}
+
+/* ===== Drop Zone ===== */
+.drop-zone {
+  position: relative;
+  border: 2px dashed var(--border);
+  border-radius: var(--radius-sm);
+  padding: 1.5rem 1rem;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color .2s, background .2s;
+}
+
+.drop-zone input[type="file"] {
+  display: none;
+}
+
+.drop-zone:hover,
+.drop-zone.drag-over {
+  border-color: var(--accent);
+  background: rgba(108, 123, 255, .06);
+}
+
+.drop-zone.has-file {
+  border-style: solid;
+  border-color: var(--success);
+  background: rgba(52, 211, 153, .05);
+}
+
+.drop-prompt {
+  color: var(--text-dim);
+}
+
+.drop-prompt svg {
+  margin-bottom: .35rem;
+  opacity: .5;
+}
+
+.drop-prompt p {
+  font-size: .82rem;
+}
+
+.file-info .file-name {
+  display: block;
+  font-weight: 500;
+  font-size: .88rem;
+  word-break: break-all;
+}
+
+.file-info .file-size {
+  font-size: .75rem;
+  color: var(--text-dim);
+}
+
+/* ===== Buttons ===== */
+.btn {
+  padding: .6rem 1rem;
+  border: none;
+  border-radius: var(--radius-sm);
+  font-family: inherit;
+  font-weight: 600;
+  font-size: .85rem;
+  cursor: pointer;
+  transition: opacity .2s, transform .1s;
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(.97);
+}
+
+.btn:disabled {
+  opacity: .35;
+  cursor: not-allowed;
+}
+
+.btn-upload {
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+
+.btn-upload:hover:not(:disabled) {
+  background: #2c3040;
+}
+
+.btn-merge {
+  width: 100%;
+  padding: .85rem;
+  font-size: 1rem;
+  background: var(--accent-g);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: .5rem;
+  box-shadow: 0 2px 16px rgba(108, 123, 255, .3);
+}
+
+.btn-merge:hover:not(:disabled) {
+  opacity: .9;
+}
+
+/* ===== Merge Section ===== */
+.merge-section {
+  margin-bottom: 2rem;
+}
+
+.merge-status {
+  text-align: center;
+  margin-top: .6rem;
+  font-size: .85rem;
+  min-height: 1.3rem;
+}
+
+.merge-status.success {
+  color: var(--success);
+}
+
+.merge-status.error {
+  color: var(--error);
+}
+
+.merge-status.pending {
+  color: var(--pending);
+}
+
+/* ===== Log ===== */
+.log-section {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1.25rem;
+}
+
+.log-section h2 {
+  font-size: .85rem;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  color: var(--text-dim);
+  margin-bottom: .75rem;
+}
+
+#log-list {
+  list-style: none;
+  max-height: 200px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+
+#log-list li {
+  padding: .35rem 0;
+  font-size: .8rem;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-dim);
+}
+
+#log-list li:first-child {
+  border-top: none;
+}
+
+#log-list li.success {
+  color: var(--success);
+}
+
+#log-list li.error {
+  color: var(--error);
+}
+
+.log-time {
+  font-variant-numeric: tabular-nums;
+  opacity: .6;
+  margin-right: .4rem;
+}
+
+/* ===== Responsive ===== */
+@media (max-width: 540px) {
+  .cards {
+    grid-template-columns: 1fr;
+  }
+}
