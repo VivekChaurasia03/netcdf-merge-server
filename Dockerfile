@@ -2,7 +2,6 @@
 FROM rust:1.85-bookworm AS builder
 
 RUN apt-get update && apt-get install -y \
-    cmake \
     make \
     g++ \
     m4 \
@@ -13,6 +12,10 @@ RUN apt-get update && apt-get install -y \
     curl \
     git \
     && rm -rf /var/lib/apt/lists/*
+
+# HDF5 build requires CMake >= 3.26; bookworm only ships 3.25.1
+RUN curl -fsSL https://github.com/Kitware/CMake/releases/download/v3.28.3/cmake-3.28.3-linux-x86_64.tar.gz \
+    | tar xz -C /usr/local --strip-components=1
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
