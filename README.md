@@ -6,6 +6,17 @@ A Rust HTTP server built with Rocket that accepts two NetCDF4 file parts, merges
 
 ## Table of Contents
 
+- [Handling Parallel Requests](#handling-parallel-requests)
+  - [What Goes Wrong](#what-goes-wrong)
+  - [Proposed Solution: Three Layers of Defense](#proposed-solution-three-layers-of-defense)
+  - [Can We Parallelize a Single Merge?](#can-we-parallelize-a-single-merge)
+  - [Why This Is Hard](#why-this-is-hard)
+- [Current Bottlenecks](#current-bottlenecks)
+  - [1. NetCDF C Library Global Mutex](#1-netcdf-c-library-global-mutex)
+  - [2. Memory Pressure During Merge](#2-memory-pressure-during-merge)
+  - [3. Bulk Variable Copying](#3-bulk-variable-copying)
+  - [4. Rocket Async Runtime Blocking](#4-rocket-async-runtime-blocking-mitigated)
+  - [5. Per-Key Lock vs Global Lock](#5-per-key-lock-vs-global-lock)
 - [How It Works](#how-it-works)
   - [Endpoints](#endpoints)
   - [In-Memory Architecture](#in-memory-architecture)
@@ -14,24 +25,164 @@ A Rust HTTP server built with Rocket that accepts two NetCDF4 file parts, merges
   - [Memory Optimizations](#memory-optimizations)
   - [Dimension Validation](#dimension-validation)
   - [Runtime Diagnostics](#runtime-diagnostics)
-- [Current Bottlenecks](#current-bottlenecks)
-  - [1. NetCDF C Library Global Mutex](#1-netcdf-c-library-global-mutex)
-  - [2. Memory Pressure During Merge](#2-memory-pressure-during-merge)
-  - [3. Bulk Variable Copying](#3-bulk-variable-copying)
-  - [4. Rocket Async Runtime Blocking](#4-rocket-async-runtime-blocking)
-  - [5. Per-Key Lock vs Global Lock](#5-per-key-lock-vs-global-lock)
-- [Handling Parallel Requests](#handling-parallel-requests)
-  - [What Goes Wrong](#what-goes-wrong)
-  - [Proposed Solution: Three Layers of Defense](#proposed-solution-three-layers-of-defense)
-  - [Why This Is Hard](#why-this-is-hard)
+- [Known Limitations](#known-limitations)
+  - [Client Disconnect During Merge](#client-disconnect-during-merge)
 - [Future Improvements](#future-improvements)
   - [1. Sequential File Processing](#1-sequential-file-processing)
   - [2. Chunked Variable Copying](#2-chunked-variable-copying)
-  - [3. Admission Control](#3-admission-control)
-  - [4. Migrate to Axum](#4-migrate-to-axum)
-  - [5. Metadata-Aware Merging](#5-metadata-aware-merging)
+  - [3. HDF5 Direct Chunk Copy](#3-hdf5-direct-chunk-copy-biggest-speedup-opportunity)
+  - [4. Admission Control](#4-admission-control)
+  - [5. Migrate to Axum](#5-migrate-to-axum)
+  - [6. Metadata-Aware Merging](#6-metadata-aware-merging)
 - [Building and Running](#building-and-running)
 - [Testing](#testing)
+
+---
+
+## Handling Parallel Requests
+
+The challenge prompt specifically asks: *"How would you make it handle parallel requests correctly?"* and notes that *"this is much harder than it seems — the netcdf implementation has lots of issues."*
+
+### What Goes Wrong
+
+There are three categories of failure when parallel requests hit this server:
+
+**Category 1: C Library Thread Safety**
+
+The NetCDF C library (and HDF5 underneath it) uses a global mutex. If two requests call `nc_open_mem` simultaneously from different threads, the mutex serializes them — safe but slow. However, if the library was compiled *without* thread-safety (`--disable-threadsafe`), there is no mutex at all, and concurrent calls cause memory corruption, segfaults, or silent data corruption.
+
+We cannot control how the C library was compiled. The `netcdf` crate's `static` feature builds it from source, but the thread-safety configuration depends on the build environment. On some platforms, it's enabled by default; on others, it isn't.
+
+**Category 2: Memory Exhaustion**
+
+Even if thread safety is guaranteed, parallel merges multiply memory pressure:
+
+- One merge of two 2 GB files requires ~6 GB RAM
+- Two simultaneous merges of different keys: ~12 GB RAM
+- Three: ~18 GB RAM
+
+On a 16 GB server, the third merge would trigger OS swap (data touching disk — violating the core requirement in spirit) or an OOM crash. Thread safety doesn't help here — the memory simply doesn't exist.
+
+**Category 3: Rocket Runtime Starvation**
+
+Rocket's async runtime has a limited thread pool (typically num_cpus threads). Each synchronous merge occupies one thread for its entire duration. If all threads are occupied by long-running merges, the server cannot accept new connections, respond to health checks, or serve the web UI.
+
+### Proposed Solution: Three Layers of Defense
+
+To handle parallel requests correctly, I would implement three complementary mechanisms:
+
+**Layer 1: Global NetCDF Mutex**
+
+Wrap all NetCDF C library calls in a process-wide mutex to guarantee thread safety regardless of how the C library was compiled:
+
+```rust
+use std::sync::Mutex;
+use once_cell::sync::Lazy; // or std::sync::LazyLock on nightly
+
+static NC_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+fn merge_netcdf(a_bytes: &[u8], b_bytes: &[u8]) -> Result<Vec<u8>, ...> {
+    let _guard = NC_LOCK.lock().unwrap();
+    // All NetCDF operations happen while holding this lock.
+    // No other thread can call into the C library concurrently.
+    // ...
+}
+```
+
+This serializes all merges, which matches the C library's internal behavior anyway (global mutex). The Rust-level lock makes the guarantee explicit and portable.
+
+**Layer 2: Memory-Aware Admission Control**
+
+Use a semaphore to limit the number of concurrent merges based on available RAM:
+
+```rust
+use tokio::sync::Semaphore;
+
+// Allow at most N concurrent merges where N = available_ram / estimated_per_merge
+static MERGE_SEMAPHORE: Lazy<Semaphore> = Lazy::new(|| {
+    let available_gb = 12; // configurable
+    let per_merge_gb = 6;  // conservative estimate
+    let max_concurrent = available_gb / per_merge_gb;
+    Semaphore::new(max_concurrent.max(1))
+});
+```
+
+Requests that exceed the limit wait in a queue rather than crashing the server. This prevents memory exhaustion and guarantees that data stays in physical RAM (no swap).
+
+**Layer 3: Offload to Blocking Thread Pool** *(implemented)*
+
+Move the merge work off the async runtime using `spawn_blocking`:
+
+```rust
+#[get("/read?<name>")]
+async fn read_merged(name: &str, state: &State<AppState>) -> ... {
+    let a_bytes = state.part_a.lock().unwrap().remove(name)...;
+    let b_bytes = state.part_b.lock().unwrap().remove(name)...;
+
+    // Run CPU-bound merge on a dedicated thread, keeping the
+    // async runtime free to handle uploads and health checks.
+    let merged = rocket::tokio::task::spawn_blocking(move || {
+        merge_netcdf(&a_bytes, &b_bytes)
+    }).await.unwrap()?;
+
+    Ok((ContentType::Binary, merged))
+}
+```
+
+This keeps the async runtime responsive even during long merges. Uploads, the web UI, and other non-merge requests continue to work normally. **This layer is already implemented in the current codebase.**
+
+### Can We Parallelize a Single Merge?
+
+A natural question: can we use divide-and-conquer to speed up one merge operation? Split the variables across threads and combine the results?
+
+**Why naive threading doesn't work:**
+
+The NetCDF C library has a process-wide global mutex. Every call — `nc_open_mem`, `nc_get_vara`, `nc_put_vara` — acquires the same lock. So even if you split variables across threads:
+
+```
+Thread 1: read temperature → write temperature    ← holds global mutex
+Thread 2: read salinity → write salinity          ← BLOCKED, waiting for Thread 1
+```
+
+You'd get sequential execution with added overhead. Rayon, crossbeam, std::thread — all hit the same wall.
+
+**What could work: multi-process divide & conquer**
+
+Each *process* gets its own copy of the C library with its own mutex:
+
+```
+Process 1: open files → merge variables [temp, pressure, wind]     → partial_1 bytes
+Process 2: open files → merge variables [salinity, current_u/v]    → partial_2 bytes
+Main:      combine partial_1 + partial_2 → final output
+```
+
+The "combine" step is itself a merge, but a simpler one — partials share the same dimensions, so combining them is just appending variables (no dimension conflicts to resolve).
+
+Implementation would use `std::process::Command` to spawn child processes, passing byte chunks via shared memory or stdin/stdout. Realistic speedup: ~2-3x for variable-heavy files.
+
+**Feasibility of different approaches:**
+
+| Approach | Speedup | Why / Why Not |
+|---|---|---|
+| **Multi-threaded** (Rayon, std::thread) | None | C library global mutex serializes all calls |
+| **Multi-process** (divide variables) | ~2-3x | Each process has its own C library mutex |
+| **Pipeline** (read var N while writing var N-1) | None | Global mutex serializes reads AND writes |
+| **Pure-Rust HDF5** (bypass C entirely) | Unlimited | No library exists for in-memory read+write |
+| **Pre-read into Rust Vecs, then batch write** | ~1.2x | Writing is already the slow part |
+
+**The honest answer:** For a single merge, the C library is the ceiling. The ~3.3s measured for a 1 GB merge is dominated by HDF5 chunk decoding during reads (~60%), HDF5 bookkeeping during writes (~30%), and memory operations (~10%). The real parallelism win is at a higher level — handling multiple *independent* merge requests concurrently (different keys), not parallelizing within one merge.
+
+### Why This Is Hard
+
+The fundamental tension is between three competing goals:
+
+1. **Throughput** — process as many merges as possible concurrently
+2. **Safety** — don't corrupt data or crash due to C library thread unsafety
+3. **Memory** — don't exceed physical RAM (which would touch disk via swap)
+
+The NetCDF C library's global mutex means goal #1 is already compromised at the library level — no matter what we do in Rust, the C calls serialize. Accepting this constraint and designing around it (global lock + admission control + spawn_blocking) is the pragmatic approach.
+
+A more ambitious solution would be to bypass the C library entirely using a pure-Rust NetCDF/HDF5 implementation (such as `hidefix` for reading, though it requires disk files and is read-only). No such library exists today that supports both in-memory reading and writing, so the C FFI approach remains the only viable option.
 
 ---
 
@@ -185,109 +336,27 @@ The current `merging` HashSet prevents concurrent merges for the **same key**, b
 
 ---
 
-## Handling Parallel Requests
+## Known Limitations
 
-The challenge prompt specifically asks: *"How would you make it handle parallel requests correctly?"* and notes that *"this is much harder than it seems — the netcdf implementation has lots of issues."*
+### Client Disconnect During Merge
 
-### What Goes Wrong
+If the client disconnects while a merge is in progress (e.g., page reload, browser close, network drop), the merge runs to completion but the result is never delivered. Because the uploaded parts are consumed at the start of the merge (`.remove()` from the store), the files are lost — the user must re-upload both parts.
 
-There are three categories of failure when parallel requests hit this server:
+**Why this happens:** The merge runs on a `spawn_blocking` thread which has no mechanism for cancellation. Rocket only detects the client disconnect when it tries to send the response body. By that point, the merge is already complete and the uploaded bytes have been freed.
 
-**Category 1: C Library Thread Safety**
-
-The NetCDF C library (and HDF5 underneath it) uses a global mutex. If two requests call `nc_open_mem` simultaneously from different threads, the mutex serializes them — safe but slow. However, if the library was compiled *without* thread-safety (`--disable-threadsafe`), there is no mutex at all, and concurrent calls cause memory corruption, segfaults, or silent data corruption.
-
-We cannot control how the C library was compiled. The `netcdf` crate's `static` feature builds it from source, but the thread-safety configuration depends on the build environment. On some platforms, it's enabled by default; on others, it isn't.
-
-**Category 2: Memory Exhaustion**
-
-Even if thread safety is guaranteed, parallel merges multiply memory pressure:
-
-- One merge of two 2 GB files requires ~6 GB RAM
-- Two simultaneous merges of different keys: ~12 GB RAM
-- Three: ~18 GB RAM
-
-On a 16 GB server, the third merge would trigger OS swap (data touching disk — violating the core requirement in spirit) or an OOM crash. Thread safety doesn't help here — the memory simply doesn't exist.
-
-**Category 3: Rocket Runtime Starvation**
-
-Rocket's async runtime has a limited thread pool (typically num_cpus threads). Each synchronous merge occupies one thread for its entire duration. If all threads are occupied by long-running merges, the server cannot accept new connections, respond to health checks, or serve the web UI.
-
-### Proposed Solution: Three Layers of Defense
-
-To handle parallel requests correctly, I would implement three complementary mechanisms:
-
-**Layer 1: Global NetCDF Mutex**
-
-Wrap all NetCDF C library calls in a process-wide mutex to guarantee thread safety regardless of how the C library was compiled:
-
-```rust
-use std::sync::Mutex;
-use once_cell::sync::Lazy; // or std::sync::LazyLock on nightly
-
-static NC_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
-
-fn merge_netcdf(a_bytes: &[u8], b_bytes: &[u8]) -> Result<Vec<u8>, ...> {
-    let _guard = NC_LOCK.lock().unwrap();
-    // All NetCDF operations happen while holding this lock.
-    // No other thread can call into the C library concurrently.
-    // ...
-}
+**Server log signature:**
+```
+[MERGE] output: 1.01 GB | total time: 5038.6ms
+>> Outcome: Success(200 OK)
+>> Remote left: client disconnect before response started.
 ```
 
-This serializes all merges, which matches the C library's internal behavior anyway (global mutex). The Rust-level lock makes the guarantee explicit and portable.
+**Possible mitigations (not implemented):**
+1. **Result cache** — store the merged output briefly under the key so a retry downloads the cached result without re-upload
+2. **Two-phase merge** — merge → store result → client polls a separate `/result?name=` endpoint to download
+3. **Keep parts until delivery** — only remove parts from the store after the HTTP response is successfully sent
 
-**Layer 2: Memory-Aware Admission Control**
-
-Use a semaphore to limit the number of concurrent merges based on available RAM:
-
-```rust
-use tokio::sync::Semaphore;
-
-// Allow at most N concurrent merges where N = available_ram / estimated_per_merge
-static MERGE_SEMAPHORE: Lazy<Semaphore> = Lazy::new(|| {
-    let available_gb = 12; // configurable
-    let per_merge_gb = 6;  // conservative estimate
-    let max_concurrent = available_gb / per_merge_gb;
-    Semaphore::new(max_concurrent.max(1))
-});
-```
-
-Requests that exceed the limit wait in a queue rather than crashing the server. This prevents memory exhaustion and guarantees that data stays in physical RAM (no swap).
-
-**Layer 3: Offload to Blocking Thread Pool**
-
-Move the merge work off the async runtime using `spawn_blocking`:
-
-```rust
-#[get("/read?<name>")]
-async fn read_merged(name: &str, state: &State<AppState>) -> ... {
-    let a_bytes = state.part_a.lock().unwrap().remove(name)...;
-    let b_bytes = state.part_b.lock().unwrap().remove(name)...;
-
-    // Run CPU-bound merge on a dedicated thread, keeping the
-    // async runtime free to handle uploads and health checks.
-    let merged = rocket::tokio::task::spawn_blocking(move || {
-        merge_netcdf(&a_bytes, &b_bytes)
-    }).await.unwrap()?;
-
-    Ok((ContentType::Binary, merged))
-}
-```
-
-This keeps the async runtime responsive even during long merges. Uploads, the web UI, and other non-merge requests continue to work normally.
-
-### Why This Is Hard
-
-The fundamental tension is between three competing goals:
-
-1. **Throughput** — process as many merges as possible concurrently
-2. **Safety** — don't corrupt data or crash due to C library thread unsafety
-3. **Memory** — don't exceed physical RAM (which would touch disk via swap)
-
-The NetCDF C library's global mutex means goal #1 is already compromised at the library level — no matter what we do in Rust, the C calls serialize. Accepting this constraint and designing around it (global lock + admission control + spawn_blocking) is the pragmatic approach.
-
-A more ambitious solution would be to bypass the C library entirely using a pure-Rust NetCDF/HDF5 implementation (such as `hidefix` for reading, though it requires disk files and is read-only). No such library exists today that supports both in-memory reading and writing, so the C FFI approach remains the only viable option.
+Each adds complexity (cache eviction, storage pressure, state management) that is not justified for a take-home challenge scope, but would be essential in production.
 
 ---
 
@@ -343,7 +412,44 @@ for start in (0..var.len()).step_by(chunk_elements) {
 
 **What's stopping it:** NetCDF variables are multi-dimensional. The `start..end` indexing above works for the flat/total element count, but the NetCDF API expects indexing per dimension (e.g., `[time_start..time_end, lat_start..lat_end]`). Correctly slicing along arbitrary dimension combinations adds significant complexity, especially for variables with 3+ dimensions. For this challenge's scope, bulk copying is the simpler correct approach.
 
-### 3. Admission Control
+### 3. HDF5 Direct Chunk Copy (Biggest Speedup Opportunity)
+
+**The problem:** Variable copying currently takes ~86% of total merge time. For a 1 GB merge:
+
+```
+copy 10 variables total . 5,298ms   ← 86% of merge time
+close & extract bytes ... 662ms     ← 11%
+everything else ......... 176ms     ← 3%
+```
+
+The Rust crate's typed API does: `alloc Vec<f32>` → `nc_get_var_float` (decompress + copy) → `nc_put_var_float` (copy + compress) → `drop Vec`. For a 46M-element variable, that's two full passes through ~178 MB of data plus a temporary allocation.
+
+**Level 1 — Untyped C API (easy, <5% gain):**
+```c
+// Skip the Rust typed API, call C directly with a void* buffer
+nc_get_var(ncid_in, varid, buffer);   // one alloc, one copy
+nc_put_var(ncid_out, varid, buffer);  // one copy
+```
+Marginal gain because `nc_get_var_float` is already a thin wrapper around `nc_get_var`. The bottleneck is the C library's internal HDF5 chunk management, not Rust-side allocation.
+
+**Level 2 — HDF5 Direct Chunk I/O (~2-3x speedup):**
+```c
+// Bypass NetCDF entirely — copy raw HDF5 chunks as opaque byte blocks
+H5DOread_chunk(dataset_in, chunk_offset, &filter_mask, raw_buffer);
+H5DOwrite_chunk(dataset_out, chunk_offset, filter_mask, raw_buffer);
+```
+This skips decompress → type-check → recompress. Chunks are memcpy'd as-is. If data uses compression (zlib, szip), the compressed bytes transfer directly — no decode/re-encode cycle.
+
+**What's stopping it:**
+1. Requires linking to `libhdf5` directly (separate C library, separate FFI bindings)
+2. Need to extract HDF5 dataset IDs from NetCDF variable IDs — undocumented internal mapping
+3. Output variable must have identical chunk layout (size, compression) to the input
+4. `H5DOread_chunk` / `H5DOwrite_chunk` come from `hdf5_hl` (the "high-level" HDF5 library) — another dependency to link
+5. Contiguous (non-chunked) variables don't support this API — need a fallback path
+
+**Bottom line:** Level 2 is the only optimization that would meaningfully cut the 5.3-second variable copy time. But it requires a second C library dependency (`libhdf5` + `libhdf5_hl`), new FFI bindings, and careful handling of chunk layout matching. The implementation risk is high for a take-home challenge, but in production this would be the first optimization to pursue.
+
+### 4. Admission Control
 
 **What:** A semaphore or bounded channel that limits how many merges can run concurrently, based on configured memory limits.
 
@@ -353,7 +459,7 @@ for start in (0..var.len()).step_by(chunk_elements) {
 
 **What's stopping it:** Requires knowing the available RAM at startup (via `sysinfo` crate or Windows API) and estimating per-merge cost. For a single-user take-home challenge, the complexity isn't justified. In production, this would be essential.
 
-### 4. Migrate to Axum
+### 5. Migrate to Axum
 
 **What:** Replace Rocket with Axum as the HTTP framework.
 
@@ -365,7 +471,7 @@ for start in (0..var.len()).step_by(chunk_elements) {
 
 **What's stopping it:** The challenge prompt recommends Rocket. Switching frameworks would require rewriting all route handlers, state management, and the static file serving. The core merge logic (`merge_netcdf`, `copy_variable`, all FFI code) would remain unchanged.
 
-### 5. Metadata-Aware Merging
+### 6. Metadata-Aware Merging
 
 **What:** Instead of resolving conflicts by variable *name* only, inspect metadata attributes like `standard_name` and `long_name` (following CF Conventions) to determine variable identity.
 

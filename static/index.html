@@ -6,6 +6,31 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NetCDF Merge Server</title>
   <link rel="stylesheet" href="/style.css" />
+  <style>
+    @keyframes shake {
+
+      0%,
+      100% {
+        transform: translateX(0);
+      }
+
+      20%,
+      60% {
+        transform: translateX(-6px);
+      }
+
+      40%,
+      80% {
+        transform: translateX(6px);
+      }
+    }
+
+    #merge-name.key-error {
+      border-color: #f44 !important;
+      box-shadow: 0 0 8px rgba(255, 68, 68, 0.5) !important;
+      animation: shake 0.4s ease;
+    }
+  </style>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
 </head>
@@ -101,7 +126,18 @@
 
     // --- helpers ---
     function getName() {
-      return $('#merge-name').value.trim() || 'default';
+      return $('#merge-name').value.trim();
+    }
+
+    // Parse error response — tries JSON first, falls back to plain text
+    async function parseError(resp) {
+      const text = await resp.text();
+      try {
+        const json = JSON.parse(text);
+        return { message: json.error || text, code: json.code || null };
+      } catch {
+        return { message: text, code: null };
+      }
     }
 
     function formatBytes(b) {
@@ -120,9 +156,21 @@
       $('#log-list').prepend(li);
     }
 
-    function updateMergeBtn() {
-      $('#btn-merge').disabled = !(uploadedA && uploadedB);
+    // Track whether each card has a file selected (not yet uploaded)
+    let fileSelectedA = false;
+    let fileSelectedB = false;
+
+    function updateButtons() {
+      const keyEmpty = !$('#merge-name').value.trim();
+      // Upload buttons: enabled only if a file is selected AND key is not empty
+      $('#btn-upload-a').disabled = !fileSelectedA || keyEmpty || uploadedA;
+      $('#btn-upload-b').disabled = !fileSelectedB || keyEmpty || uploadedB;
+      // Merge button: enabled only if both uploaded AND key is not empty
+      $('#btn-merge').disabled = !(uploadedA && uploadedB) || keyEmpty;
     }
+
+    // Re-check all buttons when key changes
+    $('#merge-name').addEventListener('input', updateButtons);
 
     function setStatus(id, text, type) {
       const el = $(`#status-${id}`);
@@ -130,11 +178,28 @@
       el.className = 'card-status ' + type;
     }
 
+    function highlightKeyInput() {
+      const input = $('#merge-name');
+      input.classList.remove('key-error');
+      void input.offsetWidth; // force reflow to restart animation
+      input.classList.add('key-error');
+      input.focus();
+      input.setAttribute('placeholder', 'Enter a key first!');
+      setTimeout(() => {
+        input.classList.remove('key-error');
+        input.setAttribute('placeholder', 'e.g. experiment_01');
+      }, 1500);
+    }
+
     // --- file selection ---
     function setupDropZone(zone, fileInput, infoEl, btnUpload) {
       fileInput.addEventListener('click', (e) => e.stopPropagation());
       zone.addEventListener('click', () => {
         if (cachedBlob) return; // locked after merge
+        if (!getName()) {
+          highlightKeyInput();
+          return;
+        }
         fileInput.click();
       });
 
@@ -145,8 +210,17 @@
         infoEl.hidden = false;
         infoEl.querySelector('.file-name').textContent = file.name;
         infoEl.querySelector('.file-size').textContent = formatBytes(file.size);
-        btnUpload.disabled = false;
         zone.classList.add('has-file');
+
+        // Track file selection per card
+        if (fileInput.id === 'file-a') fileSelectedA = true;
+        if (fileInput.id === 'file-b') fileSelectedB = true;
+        updateButtons();
+
+        // Warn if not a .nc file
+        if (!file.name.toLowerCase().endsWith('.nc')) {
+          log(`⚠ <strong>${file.name}</strong> does not have a .nc extension — server will reject non-NetCDF files`, 'error');
+        }
       });
     }
 
@@ -160,6 +234,10 @@
       const file = fileInput.files[0];
       if (!file) return;
       const name = getName();
+      if (!name) {
+        log('Upload blocked — enter a merge key first', 'error');
+        return false;
+      }
 
       setStatus(part, 'Uploading…', 'pending');
       log(`Uploading <strong>${file.name}</strong> as part_${part} (key: ${name})…`);
@@ -169,14 +247,15 @@
           method: 'POST',
           body: file,
         });
-        const text = await resp.text();
         if (resp.ok) {
           setStatus(part, '✓ Stored', 'success');
-          log(`Part ${part.toUpperCase()} stored — <em>${text}</em>`, 'success');
+          log(`Part ${part.toUpperCase()} stored`, 'success');
           return true;
         } else {
+          const err = await parseError(resp);
           setStatus(part, 'Error', 'error');
-          log(`Part ${part.toUpperCase()} failed (${resp.status}): ${text}`, 'error');
+          const codeTag = err.code ? ` [${err.code}]` : '';
+          log(`Part ${part.toUpperCase()} failed (${resp.status}${codeTag}): ${err.message}`, 'error');
           return false;
         }
       } catch (err) {
@@ -191,8 +270,7 @@
       btn.disabled = true;
       uploadedA = await upload('a', $('#file-a'));
       if (uploadedA) { btn.textContent = '✓ Uploaded'; }
-      else { btn.disabled = false; }
-      updateMergeBtn();
+      updateButtons();
     });
 
     $('#btn-upload-b').addEventListener('click', async () => {
@@ -200,8 +278,7 @@
       btn.disabled = true;
       uploadedB = await upload('b', $('#file-b'));
       if (uploadedB) { btn.textContent = '✓ Uploaded'; }
-      else { btn.disabled = false; }
-      updateMergeBtn();
+      updateButtons();
     });
 
     // --- merge ---
@@ -236,10 +313,11 @@
       try {
         const resp = await fetch(`/read?name=${encodeURIComponent(name)}`);
         if (!resp.ok) {
-          const text = await resp.text();
-          statusEl.textContent = `Error: ${text}`;
+          const err = await parseError(resp);
+          const codeTag = err.code ? ` [${err.code}]` : '';
+          statusEl.textContent = `Error: ${err.message}`;
           statusEl.className = 'merge-status error';
-          log(`Merge failed (${resp.status}): ${text}`, 'error');
+          log(`Merge failed (${resp.status}${codeTag}): ${err.message}`, 'error');
           btn.disabled = false;
           return;
         }

@@ -86,6 +86,50 @@ fn log_mem(label: &str) {
     println!("[MEM] {:<40} | RAM: {:.1} MB | Peak: {:.1} MB", label, current, peak);
 }
 
+// --- Error handling helpers ---
+
+/// Build a JSON error response: {"error": "...", "code": "..."}
+fn json_error(status: Status, code: &str, message: &str) -> status::Custom<(ContentType, String)> {
+    let escaped_msg = message.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ");
+    let body = format!(
+        r#"{{"error":"{}","code":"{}"}}"#,
+        escaped_msg, code
+    );
+    println!("[ERROR] {} {} — {}", status.code, code, message);
+    status::Custom(status, (ContentType::JSON, body))
+}
+
+/// Validate a merge key name.
+fn validate_key(name: &str) -> Result<(), status::Custom<(ContentType, String)>> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(json_error(Status::BadRequest, "KEY_EMPTY", "key name cannot be empty"));
+    }
+    if trimmed.len() > 256 {
+        return Err(json_error(Status::BadRequest, "KEY_TOO_LONG", "key name too long (max 256 chars)"));
+    }
+    Ok(())
+}
+
+/// NetCDF4 files start with HDF5 magic: 0x89 0x48 0x44 0x46
+/// Classic NetCDF starts with 'CDF' (0x43 0x44 0x46 0x01 or 0x02)
+fn is_valid_netcdf_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    // HDF5 magic (NetCDF4)
+    if bytes[0] == 0x89 && bytes[1] == 0x48 && bytes[2] == 0x44 && bytes[3] == 0x46 {
+        return true;
+    }
+    // Classic NetCDF magic
+    if bytes[0] == 0x43 && bytes[1] == 0x44 && bytes[2] == 0x46
+        && (bytes[3] == 0x01 || bytes[3] == 0x02 || bytes[3] == 0x05)
+    {
+        return true;
+    }
+    false
+}
+
 // --- FFI for in-memory NetCDF (not exposed by the high-level crate) ---
 
 #[repr(C)]
@@ -185,16 +229,31 @@ async fn upload_part_a(
     name: &str,
     data: Data<'_>,
     state: &State<AppState>,
-) -> Result<&'static str, status::Custom<String>> {
+) -> Result<&'static str, status::Custom<(ContentType, String)>> {
     let t0 = Instant::now();
     println!("\n[UPLOAD] POST /part_a?name={}", name);
     log_mem("before reading request body");
+
+    validate_key(name)?;
 
     let bytes = data
         .open(2.gibibytes())
         .into_bytes()
         .await
-        .map_err(|e| status::Custom(Status::InternalServerError, e.to_string()))?;
+        .map_err(|e| json_error(Status::InternalServerError, "READ_FAILED", &e.to_string()))?;
+
+    if bytes.is_empty() {
+        return Err(json_error(Status::BadRequest, "EMPTY_BODY", "request body is empty — no file data received"));
+    }
+
+    if !is_valid_netcdf_magic(&bytes) {
+        return Err(json_error(
+            Status::BadRequest,
+            "INVALID_FILE",
+            &format!("not a valid NetCDF file (bad magic bytes: {:02x} {:02x} {:02x} {:02x})",
+                     bytes[0], bytes[1], bytes.get(2).copied().unwrap_or(0), bytes.get(3).copied().unwrap_or(0))
+        ));
+    };
 
     let size = bytes.len();
     println!("[UPLOAD] received {} from client", format_bytes(size));
@@ -218,16 +277,31 @@ async fn upload_part_b(
     name: &str,
     data: Data<'_>,
     state: &State<AppState>,
-) -> Result<&'static str, status::Custom<String>> {
+) -> Result<&'static str, status::Custom<(ContentType, String)>> {
     let t0 = Instant::now();
     println!("\n[UPLOAD] POST /part_b?name={}", name);
     log_mem("before reading request body");
+
+    validate_key(name)?;
 
     let bytes = data
         .open(2.gibibytes())
         .into_bytes()
         .await
-        .map_err(|e| status::Custom(Status::InternalServerError, e.to_string()))?;
+        .map_err(|e| json_error(Status::InternalServerError, "READ_FAILED", &e.to_string()))?;
+
+    if bytes.is_empty() {
+        return Err(json_error(Status::BadRequest, "EMPTY_BODY", "request body is empty — no file data received"));
+    }
+
+    if !is_valid_netcdf_magic(&bytes) {
+        return Err(json_error(
+            Status::BadRequest,
+            "INVALID_FILE",
+            &format!("not a valid NetCDF file (bad magic bytes: {:02x} {:02x} {:02x} {:02x})",
+                     bytes[0], bytes[1], bytes.get(2).copied().unwrap_or(0), bytes.get(3).copied().unwrap_or(0))
+        ));
+    };
 
     let size = bytes.len();
     println!("[UPLOAD] received {} from client", format_bytes(size));
@@ -250,19 +324,22 @@ async fn upload_part_b(
 async fn read_merged(
     name: &str,
     state: &State<AppState>,
-) -> Result<(ContentType, Vec<u8>), status::Custom<String>> {
+) -> Result<(ContentType, Vec<u8>), status::Custom<(ContentType, String)>> {
     let t0 = Instant::now();
     let key = name.to_string();
     println!("\n[MERGE] GET /read?name={}", name);
     log_mem("merge start");
 
+    validate_key(name)?;
+
     // Prevent concurrent merges for the same key
     {
         let mut merging = state.merging.lock().unwrap();
         if !merging.insert(key.clone()) {
-            return Err(status::Custom(
+            return Err(json_error(
                 Status::TooManyRequests,
-                format!("merge already in progress for '{}'", name),
+                "MERGE_IN_PROGRESS",
+                &format!("merge already in progress for '{}'", name),
             ));
         }
     }
@@ -272,19 +349,23 @@ async fn read_merged(
         Some(b) => b,
         None => {
             state.merging.lock().unwrap().remove(&key);
-            return Err(status::Custom(
+            return Err(json_error(
                 Status::NotFound,
-                format!("part_a not found for '{}'", name),
+                "NOT_FOUND",
+                &format!("part_a not found for '{}' — upload it first", name),
             ));
         }
     };
     let b_bytes = match state.part_b.lock().unwrap().remove(name) {
         Some(b) => b,
         None => {
+            // Restore part_a since we already removed it
+            state.part_a.lock().unwrap().insert(key.clone(), a_bytes);
             state.merging.lock().unwrap().remove(&key);
-            return Err(status::Custom(
+            return Err(json_error(
                 Status::NotFound,
-                format!("part_b not found for '{}'", name),
+                "NOT_FOUND",
+                &format!("part_b not found for '{}' — upload it first", name),
             ));
         }
     };
@@ -297,7 +378,6 @@ async fn read_merged(
     log_mem("after removing parts from store");
 
     // Run CPU-heavy merge on a blocking thread to avoid starving the async runtime.
-    // This lets Rocket continue serving uploads while a merge is in progress.
     let merge_result = rocket::tokio::task::spawn_blocking(move || {
         merge_netcdf(&a_bytes, &b_bytes).map_err(|e| e.to_string())
     })
@@ -313,9 +393,10 @@ async fn read_merged(
                 key,
                 t0.elapsed().as_secs_f64() * 1000.0
             );
-            status::Custom(
+            json_error(
                 Status::InternalServerError,
-                format!("merge task failed: {}", e),
+                "MERGE_FAILED",
+                &format!("merge task panicked: {}", e),
             )
         })?
         .map_err(|e| {
@@ -324,7 +405,12 @@ async fn read_merged(
                 key,
                 t0.elapsed().as_secs_f64() * 1000.0
             );
-            status::Custom(Status::InternalServerError, e)
+            // Classify: dimension mismatch is a user input error (422), not a server error
+            if e.contains("dimension '") && e.contains("has size") {
+                json_error(Status::UnprocessableEntity, "DIMENSION_MISMATCH", &e)
+            } else {
+                json_error(Status::InternalServerError, "MERGE_FAILED", &e)
+            }
         })?;
 
     println!(
