@@ -1,5 +1,5 @@
 # Stage 1: Build
-FROM rust:1.83-bookworm AS builder
+FROM rust:1.85-bookworm AS builder
 
 RUN apt-get update && apt-get install -y \
     cmake \
@@ -7,11 +7,19 @@ RUN apt-get update && apt-get install -y \
     g++ \
     m4 \
     pkg-config \
+    zlib1g-dev \
+    libssl-dev \
+    libcurl4-openssl-dev \
+    curl \
+    git \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src/ src/
+
+# Limit parallel jobs to avoid OOM on free-tier build machines
+ENV CARGO_BUILD_JOBS=2
 
 RUN cargo build --release
 
