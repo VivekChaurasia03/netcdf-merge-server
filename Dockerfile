@@ -19,11 +19,16 @@ RUN curl -fsSL https://github.com/Kitware/CMake/releases/download/v3.28.3/cmake-
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
-COPY src/ src/
 
-# Limit parallel jobs to avoid OOM on free-tier build machines
+# Build dependencies first with a dummy main — this layer is cached as long as
+# Cargo.toml/Cargo.lock don't change, so deps never recompile on src-only changes.
 ENV CARGO_BUILD_JOBS=2
+RUN mkdir src && echo 'fn main(){}' > src/main.rs && \
+    cargo build --release && \
+    rm -f target/release/deps/netcdf_merge_server*
 
+# Copy real source and rebuild — only your code compiles, not the deps.
+COPY src/ src/
 RUN cargo build --release
 
 # Stage 2: Runtime (minimal image)

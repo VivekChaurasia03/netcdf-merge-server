@@ -19,54 +19,30 @@ struct AppState {
     merging: Mutex<HashSet<String>>,
 }
 
-// --- Memory diagnostics (Windows API, no extra crates) ---
+// --- Memory diagnostics (Linux /proc/self/status) ---
 
-#[cfg(target_os = "windows")]
-#[repr(C)]
-#[allow(non_snake_case)]
-struct ProcessMemoryCounters {
-    cb: u32,
-    PageFaultCount: u32,
-    PeakWorkingSetSize: usize,
-    WorkingSetSize: usize,
-    QuotaPeakPagedPoolUsage: usize,
-    QuotaPagedPoolUsage: usize,
-    QuotaPeakNonPagedPoolUsage: usize,
-    QuotaNonPagedPoolUsage: usize,
-    PagefileUsage: usize,
-    PeakPagefileUsage: usize,
-}
-
-#[cfg(target_os = "windows")]
-extern "system" {
-    fn K32GetProcessMemoryInfo(
-        process: *mut c_void,
-        ppsmemCounters: *mut ProcessMemoryCounters,
-        cb: u32,
-    ) -> i32;
-    fn GetCurrentProcess() -> *mut c_void;
-}
-
-/// Returns (current_working_set_mb, peak_working_set_mb)
-#[cfg(target_os = "windows")]
+/// Returns (current_rss_mb, peak_rss_mb) from /proc/self/status.
+/// VmRSS = current resident set size, VmHWM = peak RSS (High Water Mark).
 fn get_memory_mb() -> (f64, f64) {
-    unsafe {
-        let process = GetCurrentProcess();
-        let mut counters = std::mem::zeroed::<ProcessMemoryCounters>();
-        counters.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
-        if K32GetProcessMemoryInfo(process, &mut counters, counters.cb) != 0 {
-            let current = counters.WorkingSetSize as f64 / (1024.0 * 1024.0);
-            let peak = counters.PeakWorkingSetSize as f64 / (1024.0 * 1024.0);
-            (current, peak)
-        } else {
-            (-1.0, -1.0)
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return (-1.0, -1.0);
+    };
+    let mut current_kb: Option<u64> = None;
+    let mut peak_kb: Option<u64> = None;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            current_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+            peak_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        }
+        if current_kb.is_some() && peak_kb.is_some() {
+            break;
         }
     }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn get_memory_mb() -> (f64, f64) {
-    (-1.0, -1.0) // not available
+    match (current_kb, peak_kb) {
+        (Some(c), Some(p)) => (c as f64 / 1024.0, p as f64 / 1024.0),
+        _ => (-1.0, -1.0),
+    }
 }
 
 fn format_bytes(b: usize) -> String {
@@ -379,7 +355,7 @@ async fn read_merged(
 
     // Run CPU-heavy merge on a blocking thread to avoid starving the async runtime.
     let merge_result = rocket::tokio::task::spawn_blocking(move || {
-        merge_netcdf(&a_bytes, &b_bytes).map_err(|e| e.to_string())
+        merge_netcdf(a_bytes, b_bytes).map_err(|e| e.to_string())
     })
     .await;
 
@@ -425,98 +401,117 @@ async fn read_merged(
 
 // --- Merge logic ---
 
-fn merge_netcdf(a_bytes: &[u8], b_bytes: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let step = Instant::now();
-
-    let file_a: netcdf::File = open_mem_file("a.nc", a_bytes)?;
-    println!("[MERGE]   open file_a ............. {:.1}ms", step.elapsed().as_secs_f64() * 1000.0);
-    let step = Instant::now();
-
-    let file_b: netcdf::File = open_mem_file("b.nc", b_bytes)?;
-    println!("[MERGE]   open file_b ............. {:.1}ms", step.elapsed().as_secs_f64() * 1000.0);
-    let step = Instant::now();
-
+fn merge_netcdf(a_bytes: Vec<u8>, b_bytes: Vec<u8>) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let estimated = a_bytes.len() + b_bytes.len();
+    let step = Instant::now();
     // Safety: if an error occurs below, `output` (FileMut) drops normally,
     // calling nc_close() which frees the C library's internal memory — no leak.
     // forget() is only called on the success path inside close_mem_file().
     let (mut output, ncid) = create_mem_file("output.nc", estimated)?;
     println!("[MERGE]   create output (pre-alloc {}) .. {:.1}ms", format_bytes(estimated), step.elapsed().as_secs_f64() * 1000.0);
-    log_mem("after opening all 3 files");
 
     let mut seen_attrs: HashSet<String> = HashSet::new();
     let mut seen_dims: HashSet<String> = HashSet::new();
     let mut seen_vars: HashSet<String> = HashSet::new();
+    let mut var_count = 0;
 
-    // 1. Copy global attributes — first file wins on conflict
+    // --- Phase 1: process file_a entirely, then free its memory ---
     let step = Instant::now();
-    for file in [&file_a, &file_b] {
-        for attr in file.attributes() {
-            let aname = attr.name().to_string();
-            if seen_attrs.insert(aname.clone()) {
-                let val = attr.value()?;
-                output.add_attribute(&aname, val)?;
+    let file_a = open_mem_file("a.nc", &a_bytes)?;
+    println!("[MERGE]   open file_a ............. {:.1}ms", step.elapsed().as_secs_f64() * 1000.0);
+
+    for attr in file_a.attributes() {
+        let aname = attr.name().to_string();
+        if seen_attrs.insert(aname.clone()) {
+            output.add_attribute(&aname, attr.value()?)?;
+        }
+    }
+    for dim in file_a.dimensions() {
+        let dname = dim.name();
+        if seen_dims.insert(dname.clone()) {
+            if dim.is_unlimited() {
+                output.add_unlimited_dimension(&dname)?;
+            } else {
+                output.add_dimension(&dname, dim.len())?;
             }
         }
     }
-    println!("[MERGE]   copy {} global attrs .... {:.1}ms", seen_attrs.len(), step.elapsed().as_secs_f64() * 1000.0);
-
-    // 2. Copy dimensions — first file wins on conflict
     let step = Instant::now();
-    for file in [&file_a, &file_b] {
-        for dim in file.dimensions() {
-            let dname = dim.name();
-            if seen_dims.insert(dname.clone()) {
-                if dim.is_unlimited() {
-                    output.add_unlimited_dimension(&dname)?;
-                } else {
-                    output.add_dimension(&dname, dim.len())?;
-                }
-            }
+    for var in file_a.variables() {
+        let vname = var.name();
+        if seen_vars.insert(vname.clone()) {
+            let vt = Instant::now();
+            let var_len = var.len();
+            let var_type = format!("{:?}", var.vartype());
+            let dims: Vec<String> = var.dimensions().iter().map(|d| format!("{}={}", d.name(), d.len())).collect();
+            copy_variable(&var, &mut output)?;
+            var_count += 1;
+            println!("[MERGE]     var '{}' ({}, [{}], {} elements) .. {:.1}ms",
+                vname, var_type, dims.join(", "), var_len, vt.elapsed().as_secs_f64() * 1000.0);
+            log_mem(&format!("after copying var '{}'", vname));
         }
     }
-    println!("[MERGE]   copy {} dimensions ...... {:.1}ms", seen_dims.len(), step.elapsed().as_secs_f64() * 1000.0);
+    println!("[MERGE]   copy a: {} attrs/dims, {} vars .. {:.1}ms", seen_attrs.len(), var_count, step.elapsed().as_secs_f64() * 1000.0);
+    drop(file_a);   // release borrow so a_bytes can be freed
+    drop(a_bytes);  // free ~1 GB
+    log_mem("after freeing file_a");
 
-    // 2b. Validate dimension sizes — detect conflicts early
+    // --- Phase 2: process file_b entirely, then free its memory ---
+    let step = Instant::now();
+    let file_b = open_mem_file("b.nc", &b_bytes)?;
+    println!("[MERGE]   open file_b ............. {:.1}ms", step.elapsed().as_secs_f64() * 1000.0);
+
+    for attr in file_b.attributes() {
+        let aname = attr.name().to_string();
+        if seen_attrs.insert(aname.clone()) {
+            output.add_attribute(&aname, attr.value()?)?;
+        }
+    }
     for dim in file_b.dimensions() {
         let dname = dim.name();
-        if let Some(existing) = output.dimension(&dname) {
-            if existing.len() != dim.len() {
-                return Err(format!(
-                    "dimension '{}' has size {} in part_b but size {} in part_a",
-                    dname,
-                    dim.len(),
-                    existing.len()
-                )
-                .into());
+        if seen_dims.contains(&dname) {
+            // Validate matching size — detect conflicts early
+            if let Some(existing) = output.dimension(&dname) {
+                if existing.len() != dim.len() {
+                    return Err(format!(
+                        "dimension '{}' has size {} in part_b but size {} in part_a",
+                        dname, dim.len(), existing.len()
+                    ).into());
+                }
+            }
+        } else {
+            seen_dims.insert(dname.clone());
+            if dim.is_unlimited() {
+                output.add_unlimited_dimension(&dname)?;
+            } else {
+                output.add_dimension(&dname, dim.len())?;
             }
         }
     }
-
-    // 3. Copy variables (with data + attributes) — first file wins on conflict
+    let b_var_start = var_count;
     let step = Instant::now();
-    let mut var_count = 0;
-    for file in [&file_a, &file_b] {
-        for var in file.variables() {
-            let vname = var.name();
-            if seen_vars.insert(vname.clone()) {
-                let vt = Instant::now();
-                let var_len = var.len();
-                let var_type = format!("{:?}", var.vartype());
-                let dims: Vec<String> = var.dimensions().iter().map(|d| format!("{}={}", d.name(), d.len())).collect();
-
-                copy_variable(&var, &mut output)?;
-                var_count += 1;
-
-                println!("[MERGE]     var '{}' ({}, [{}], {} elements) .. {:.1}ms",
-                    vname, var_type, dims.join(", "), var_len, vt.elapsed().as_secs_f64() * 1000.0);
-                log_mem(&format!("after copying var '{}'", vname));
-            }
+    for var in file_b.variables() {
+        let vname = var.name();
+        if seen_vars.insert(vname.clone()) {
+            let vt = Instant::now();
+            let var_len = var.len();
+            let var_type = format!("{:?}", var.vartype());
+            let dims: Vec<String> = var.dimensions().iter().map(|d| format!("{}={}", d.name(), d.len())).collect();
+            copy_variable(&var, &mut output)?;
+            var_count += 1;
+            println!("[MERGE]     var '{}' ({}, [{}], {} elements) .. {:.1}ms",
+                vname, var_type, dims.join(", "), var_len, vt.elapsed().as_secs_f64() * 1000.0);
+            log_mem(&format!("after copying var '{}'", vname));
         }
     }
-    println!("[MERGE]   copy {} variables total . {:.1}ms", var_count, step.elapsed().as_secs_f64() * 1000.0);
+    println!("[MERGE]   copy b: {} new vars .. {:.1}ms", var_count - b_var_start, step.elapsed().as_secs_f64() * 1000.0);
+    drop(file_b);   // release borrow so b_bytes can be freed
+    drop(b_bytes);  // free ~1 GB
+    log_mem("after freeing file_b");
 
-    // 4. Close and extract bytes
+    println!("[MERGE]   {} variables total", var_count);
+
+    // --- Phase 3: close — inputs already freed, only HDF5 buffer + output buffer in RAM ---
     let step = Instant::now();
     let result = close_mem_file(output, ncid)?;
     println!("[MERGE]   close & extract bytes ... {:.1}ms | output: {}", step.elapsed().as_secs_f64() * 1000.0, format_bytes(result.len()));

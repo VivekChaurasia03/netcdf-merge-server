@@ -4,5 +4,6 @@ cargo.log
 .claude
 CLAUDE.md
 docs
-.cargo/
 hdf5-msvc-fix.cmake
+Small_files
+Big_files
